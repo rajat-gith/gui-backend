@@ -1,150 +1,114 @@
-const WebSocket = require("ws");
-require("dotenv").config();
-const SQLConnector = require("../utils/dbConnectorClass");
 const axios = require("axios");
-const { sendStatusToUser, connections } = require("../utils/wsController");
+const config = require("../config");
+const { sqlConnector } = require("../utils/dbConnectorClass");
 
-const sqlConnector = new SQLConnector();
-let isDatabaseConnected = false; // Default to false at the start
-const WS_PORT = process.env.WS_PORT || 8080;
-const wss = new WebSocket.Server({ port: WS_PORT });
-let lastCheckTime = null;
-const connectionUserMap = new Map();
-const userConnectionsMap = new Map();
+/** Wraps async handlers so thrown errors reach the central error handler. */
+const handle = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
-const connectDatabase = async (req, res) => {
-  const { dbType, host, port, user, password, database, connectionId } =
-    req.body;
+const listConnections = handle(async (req, res) => {
+  res.json({ success: true, data: sqlConnector.list(req.userId) });
+});
 
-  console.log({ dbType, host, port, user, password, database, connectionId });
+const connectDatabase = handle(async (req, res) => {
+  const connection = await sqlConnector.connect(req.userId, req.body);
+  res.status(201).json({ success: true, data: connection });
+});
 
-  if (!dbType || !host || !user || !password || !connectionId) {
+const disconnectDatabase = handle(async (req, res) => {
+  await sqlConnector.disconnect(req.userId, req.params.id);
+  res.json({ success: true, data: { id: req.params.id } });
+});
+
+const listDatabases = handle(async (req, res) => {
+  const data = await sqlConnector.listDatabases(req.userId, req.params.id);
+  res.json({ success: true, data });
+});
+
+const listTables = handle(async (req, res) => {
+  const data = await sqlConnector.listTables(req.userId, req.params.id, req.params.db);
+  res.json({ success: true, data });
+});
+
+const listColumns = handle(async (req, res) => {
+  const { id, db, table } = req.params;
+  const data = await sqlConnector.listColumns(req.userId, id, db, table);
+  res.json({ success: true, data });
+});
+
+const runQuery = handle(async (req, res) => {
+  const { query, database } = req.body;
+  const data = await sqlConnector.query(req.userId, req.params.id, query, { database });
+  res.json({ success: true, data });
+});
+
+const generateQuery = handle(async (req, res) => {
+  const { naturalQuery, database, table } = req.body;
+  const { id } = req.params;
+
+  const connection = sqlConnector.list(req.userId).find((c) => c.id === id);
+  if (!connection) {
     return res
-      .status(400)
-      .json({ success: false, data: "Missing required parameters" });
+      .status(404)
+      .json({ success: false, message: "Connection not found, please reconnect." });
   }
 
-  try {
-    const message = await sqlConnector.connect({
-      connectionId,
-      dbType,
-      host,
-      port,
-      user,
-      password,
-      database,
-    });
-
-    return res.json({ success: true, data: message });
-  } catch (error) {
-    console.error("Database Connection Error:", error.message);
-    return res.status(400).json({ success: false, data: error.message });
-  }
-};
-
-// Disconnect from the database
-const disconnectDatabase = async (req, res) => {
-  try {
-    const { id } = req.body;
-    const message = await sqlConnector.disconnect(id);
-    isDatabaseConnected = false;
-    return res.json({ success: true, data: message });
-  } catch (error) {
-    console.error("Database Disconnection Error:", error.message);
-    return res.status(400).json({ success: false, data: error.message });
-  }
-};
-
-// Run a database query
-const runQuery = async (req, res) => {
-  const { query, connectionId } = req.body;
-  console.log(req.body);
-  if (!query) {
-    return res.status(400).json({ success: false, data: "Query is required" });
-  }
-
-  try {
-    const results = await sqlConnector.query(connectionId, query);
-    return res.json({ success: true, data: results });
-  } catch (error) {
-    const response = error.message.includes("Not connected to a database")
-      ? {
-          status: 503,
-          data: "Database connection not established. Please try again later.",
-        }
-      : { status: 500, data: error };
-
+  const columns = await sqlConnector.listColumns(req.userId, id, database, table);
+  if (columns.length === 0) {
     return res
-      .status(response.status)
-      .json({ success: false, data: response.data });
+      .status(404)
+      .json({ success: false, message: `Table "${table}" was not found in "${database}".` });
   }
-};
 
-// Fetch columns from the specified table
-const fetchColumnsFromDB = async (tableName, connId) => {
   try {
-    const fetchColumnsQuery = `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '${tableName}'`;
-    const res = await sqlConnector.query(connId, fetchColumnsQuery);
+    const { data } = await axios.post(
+      `${config.fastApiUrl}/process-query`,
+      {
+        natural_query: naturalQuery,
+        table_name: table,
+        schema_name: database,
+        dialect: connection.dbType,
+        columns: Object.fromEntries(columns.map((c) => [c.name, c.fullType || c.dataType])),
+      },
+      { timeout: 30000 }
+    );
 
-    if (!res || res.length === 0) {
-      throw new Error(`No columns found for table: ${tableName}`);
+    if (!data?.sql_query) {
+      return res
+        .status(502)
+        .json({ success: false, message: "The suggestion service returned no query." });
     }
-    return res.reduce((acc, row) => {
-      acc[row.COLUMN_NAME] = row.DATA_TYPE;
-      return acc;
-    }, {});
-  } catch (error) {
-    console.error("Error fetching columns:", error.message);
-    throw new Error("Failed to fetch columns from the database.");
-  }
-};
 
-// Generate a SQL query based on a natural query and table name
-const generateQuery = async (req, res) => {
-  const { naturalQuery, tableName, connId } = req.body;
-
-  if (!naturalQuery || !tableName) {
-    return res.status(400).json({
-      success: false,
-      data: "Both naturalQuery and tableName are required.",
+    return res.json({
+      success: true,
+      data: {
+        query: data.sql_query,
+        source: data.source || "rules",
+        explanation: data.explanation || null,
+      },
     });
-  }
-
-  try {
-    const columns = await fetchColumnsFromDB(tableName, connId);
-
-    const fastApiUrl = process.env.FASTAPI_URL;
-    if (!fastApiUrl) {
-      return res.status(500).json({
+  } catch (err) {
+    if (err.response) {
+      const detail = err.response.data?.detail;
+      return res.status(err.response.status === 400 ? 400 : 502).json({
         success: false,
-        data: "FastAPI URL is not configured in environment variables.",
+        message: typeof detail === "string" ? detail : "Could not generate a query for that question.",
       });
     }
-
-    const fastApiResponse = await axios.post(`${fastApiUrl}/process-query`, {
-      natural_query: naturalQuery,
-      table_name: tableName,
-      columns: columns,
+    console.error("Query suggestion service error:", err.message);
+    return res.status(503).json({
+      success: false,
+      message: "The query suggestion service is unavailable. Make sure it is running.",
     });
-
-    const { sql_query: sqlQuery } = fastApiResponse.data;
-    if (!sqlQuery) {
-      throw new Error("Failed to generate SQL query from FastAPI.");
-    }
-
-    return res.json({ success: true, query: sqlQuery });
-  } catch (error) {
-    console.error("Error in Query Generation:", error.message);
-    const errorMessage = error.response
-      ? `FastAPI Error: ${error}`
-      : "Failed to process the request.";
-    return res.status(500).json({ success: false, data: errorMessage });
   }
-};
+});
 
 module.exports = {
+  listConnections,
   connectDatabase,
-  runQuery,
   disconnectDatabase,
+  listDatabases,
+  listTables,
+  listColumns,
+  runQuery,
   generateQuery,
 };
